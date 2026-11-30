@@ -11,6 +11,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  Presentation,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -19,6 +20,11 @@ import { LoginView } from './components/LoginView';
 import { MonthlyIssuesView } from './components/MonthlyIssuesView';
 import { OrderDetailDrawer } from './components/OrderDetailDrawer';
 import { PackingQueueTable } from './components/PackingQueueTable';
+import {
+  PresentationBar,
+  PresentIntervalSec,
+  PresentSlideInfo,
+} from './components/PresentationBar';
 import { WeeklyCapacityView } from './components/StationsView';
 import {
   CapacityScorecardStrip,
@@ -63,6 +69,14 @@ type ActiveView =
   | 'weekly'
   | 'daily-issues'
   | 'monthly-issues';
+
+const PRESENT_SLIDES: (PresentSlideInfo & { id: ActiveView })[] = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'daily', label: 'Daily Log' },
+  { id: 'weekly', label: 'Weekly Summary' },
+  { id: 'daily-issues', label: 'Daily Internal Issues' },
+  { id: 'monthly-issues', label: 'Monthly Internal Issues' },
+];
 
 const STORAGE_PUBLIC_SHEET_KEY = 'packline_public_sheet_config';
 
@@ -128,6 +142,128 @@ export default function App() {
   );
   const [selectedRecord, setSelectedRecord] =
     useState<PackingCapacityRow | null>(null);
+
+  const [isPresenting, setIsPresenting] = useState(false);
+  const [isPresentPlaying, setIsPresentPlaying] = useState(true);
+  const [presentIntervalSec, setPresentIntervalSec] =
+    useState<PresentIntervalSec>(15);
+  const [presentElapsedMs, setPresentElapsedMs] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const canFullscreen =
+    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
+
+  const stepPresentSlide = useCallback((delta: 1 | -1) => {
+    setSelectedRecord(null);
+    setPresentElapsedMs(0);
+    setActiveView((prev) => {
+      const idx = PRESENT_SLIDES.findIndex((s) => s.id === prev);
+      const baseIdx = idx === -1 ? 0 : idx;
+      const nextIdx =
+        (baseIdx + delta + PRESENT_SLIDES.length) % PRESENT_SLIDES.length;
+      return PRESENT_SLIDES[nextIdx].id;
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleSelectPresentSlide = useCallback((id: string) => {
+    setSelectedRecord(null);
+    setPresentElapsedMs(0);
+    setActiveView(id as ActiveView);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleStartPresent = useCallback(() => {
+    setMobileNavOpen(false);
+    setIsPresenting(true);
+    setIsPresentPlaying(true);
+    setPresentElapsedMs(0);
+  }, []);
+
+  const handleExitPresent = useCallback(() => {
+    setIsPresenting(false);
+    setIsPresentPlaying(false);
+    setPresentElapsedMs(0);
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined' || !document.fullscreenEnabled) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isPresenting || !isPresentPlaying || !user) return;
+    const totalMs = presentIntervalSec * 1000;
+    let lastTick = Date.now();
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const delta = now - lastTick;
+      lastTick = now;
+      setPresentElapsedMs((prev) => {
+        const next = prev + delta;
+        return next >= totalMs ? totalMs : next;
+      });
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [isPresenting, isPresentPlaying, presentIntervalSec, user]);
+
+  useEffect(() => {
+    if (!isPresenting || !isPresentPlaying) return;
+    if (presentElapsedMs < presentIntervalSec * 1000) return;
+    stepPresentSlide(1);
+  }, [
+    presentElapsedMs,
+    presentIntervalSec,
+    isPresenting,
+    isPresentPlaying,
+    stepPresentSlide,
+  ]);
+
+  useEffect(() => {
+    if (!isPresenting) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        tag === 'TEXTAREA' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepPresentSlide(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepPresentSlide(-1);
+      } else if (e.key === ' ' && tag !== 'BUTTON') {
+        e.preventDefault();
+        setIsPresentPlaying((p) => !p);
+      } else if (e.key === 'Escape' && !selectedRecord) {
+        e.preventDefault();
+        handleExitPresent();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isPresenting, selectedRecord, stepPresentSlide, handleExitPresent]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -762,13 +898,15 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen cosmic-stage text-[#F2E9FF] flex relative">
         {/* Desktop Sidebar */}
-        <aside className="hidden lg:block w-64 shrink-0 glass-sidebar border-r sticky top-0 h-screen z-20">
-          {renderSidebarContent(false)}
-        </aside>
+        {!isPresenting && (
+          <aside className="hidden lg:block w-64 shrink-0 glass-sidebar border-r sticky top-0 h-screen z-20">
+            {renderSidebarContent(false)}
+          </aside>
+        )}
 
         {/* Mobile Navigation Drawer */}
         <AnimatePresence>
-          {mobileNavOpen && (
+          {!isPresenting && mobileNavOpen && (
             <div className="fixed inset-0 z-50 lg:hidden flex">
               <motion.div
                 initial={{ opacity: 0 }}
@@ -797,20 +935,35 @@ export default function App() {
           {/* Top Bar */}
           <header className="h-14 glass-header border-b px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
             <div className="flex items-center gap-3 min-w-0">
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(true)}
-                className="lg:hidden p-2 -ml-2 text-[#D1B8FF]/80 hover:text-[#F2E9FF] rounded-lg hover:bg-[#6A2FC8]/25 transition-colors cursor-pointer"
-                aria-label="Open navigation menu"
-              >
-                <Menu className="w-5 h-5" />
-              </button>
+              {!isPresenting && (
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(true)}
+                  className="lg:hidden p-2 -ml-2 text-[#D1B8FF]/80 hover:text-[#F2E9FF] rounded-lg hover:bg-[#6A2FC8]/25 transition-colors cursor-pointer"
+                  aria-label="Open navigation menu"
+                >
+                  <Menu className="w-5 h-5" />
+                </button>
+              )}
               <span className="text-sm font-medium text-[#D1B8FF] truncate">
                 {viewTitles[activeView]}
               </span>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={isPresenting ? handleExitPresent : handleStartPresent}
+                className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-all duration-150 ${
+                  isPresenting
+                    ? 'bg-[#6A2FC8]/40 text-[#F2E9FF] border border-[#9D71E8]/60 shadow-[0_0_16px_-4px_rgba(157,113,232,0.75)] hover:bg-[#6A2FC8]/55'
+                    : 'glass-control hover:bg-[#6A2FC8]/25'
+                }`}
+              >
+                <Presentation className="w-3.5 h-3.5 text-[#D1B8FF]" />
+                <span>{isPresenting ? 'Exit Present' : 'Present'}</span>
+              </button>
+
               <select
                 value={autoRefreshSec}
                 onChange={(e) => setAutoRefreshSec(Number(e.target.value))}
@@ -841,7 +994,11 @@ export default function App() {
           </header>
 
           {/* Main Workspace Viewport */}
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto space-y-6">
+          <main
+            className={`flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto space-y-6 ${
+              isPresenting ? 'pb-28 sm:pb-24' : ''
+            }`}
+          >
             {syncError && (
               <motion.div
                 initial={{ opacity: 0, y: -6 }}
@@ -1056,6 +1213,35 @@ export default function App() {
           record={selectedRecord}
           onClose={() => setSelectedRecord(null)}
         />
+
+        {/* Presentation Loop Control Deck */}
+        <AnimatePresence>
+          {isPresenting && (
+            <PresentationBar
+              slides={PRESENT_SLIDES}
+              activeSlideId={activeView}
+              isPlaying={isPresentPlaying}
+              intervalSec={presentIntervalSec}
+              progressPct={(presentElapsedMs / (presentIntervalSec * 1000)) * 100}
+              remainingSec={Math.max(
+                0,
+                Math.ceil((presentIntervalSec * 1000 - presentElapsedMs) / 1000)
+              )}
+              isFullscreen={isFullscreen}
+              canFullscreen={canFullscreen}
+              onSelectSlide={handleSelectPresentSlide}
+              onPrev={() => stepPresentSlide(-1)}
+              onNext={() => stepPresentSlide(1)}
+              onTogglePlay={() => setIsPresentPlaying((p) => !p)}
+              onChangeInterval={(sec) => {
+                setPresentIntervalSec(sec);
+                setPresentElapsedMs(0);
+              }}
+              onToggleFullscreen={handleToggleFullscreen}
+              onExit={handleExitPresent}
+            />
+          )}
+        </AnimatePresence>
       </div>
     </MotionConfig>
   );
