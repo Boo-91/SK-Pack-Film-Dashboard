@@ -19,7 +19,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   app.get('/api/sheet', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
 
     const checkOnly = req.query.check === '1';
     const defaultEnvUrl = process.env.GOOGLE_SHEET_URL || '';
@@ -47,6 +47,16 @@ async function startServer() {
     const sheetName =
       typeof req.query.sheet === 'string' ? req.query.sheet.trim() : '';
     const gid = typeof req.query.gid === 'string' ? req.query.gid.trim() : '';
+    const dailySheet =
+      typeof req.query.dailySheet === 'string'
+        ? req.query.dailySheet.trim()
+        : '';
+    const monthlySheet =
+      typeof req.query.monthlySheet === 'string'
+        ? req.query.monthlySheet.trim()
+        : '';
+    const bundle = req.query.bundle === '1';
+    const forceRefresh = req.query.force === '1';
 
     const targetUrl = requestedUrl || defaultEnvUrl.trim();
     if (!targetUrl) {
@@ -62,6 +72,10 @@ async function startServer() {
         urlOrId: targetUrl,
         sheetName: sheetName || undefined,
         gid: gid || undefined,
+        dailySheet: dailySheet || undefined,
+        monthlySheet: monthlySheet || undefined,
+        bundle,
+        forceRefresh,
       });
       res.status(200).json(result);
     } catch (err) {

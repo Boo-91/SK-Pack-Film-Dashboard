@@ -5,8 +5,11 @@ export interface PublicSheetFetchResult {
   spreadsheetId: string;
   gid: string | null;
   rows: string[][];
+  dailyRows?: string[][] | null;
+  monthlyRows?: string[][] | null;
   fetchedAt: string;
   authMode?: 'service-account' | 'public-csv';
+  cached?: boolean;
 }
 
 interface ServiceAccountCreds {
@@ -263,62 +266,179 @@ async function getServiceAccountAccessToken(
   return tokenData.access_token;
 }
 
+interface CachedSheetMeta {
+  sheets: Array<{ sheetId?: number; title: string }>;
+  expiresAt: number;
+}
+
+interface CachedSheetResponse {
+  result: PublicSheetFetchResult;
+  expiresAt: number;
+}
+
+const META_CACHE_TTL_MS = 10 * 60 * 1000;
+const SHEET_CACHE_TTL_MS = 45 * 1000;
+const MAX_CACHE_ENTRIES = 50;
+
+const spreadsheetMetaCache = new Map<string, CachedSheetMeta>();
+const sheetResponseCache = new Map<string, CachedSheetResponse>();
+const inFlightRequests = new Map<string, Promise<PublicSheetFetchResult>>();
+
+function pruneMapIfNeeded<K, V>(map: Map<K, V>, maxEntries = MAX_CACHE_ENTRIES) {
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+async function getSpreadsheetTabsMeta(params: {
+  spreadsheetId: string;
+  accessToken: string;
+  creds: ServiceAccountCreds;
+  forceRefresh?: boolean;
+}): Promise<Array<{ sheetId?: number; title: string }>> {
+  const now = Date.now();
+  const cached = spreadsheetMetaCache.get(params.spreadsheetId);
+  if (!params.forceRefresh && cached && cached.expiresAt > now) {
+    return cached.sheets;
+  }
+
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    params.spreadsheetId
+  )}?fields=sheets.properties(sheetId,title)`;
+
+  const metaRes = await fetch(metaUrl, {
+    headers: { Authorization: `Bearer ${params.accessToken}` },
+    cache: 'no-store',
+  });
+
+  if (!metaRes.ok) {
+    const errBody = (await metaRes.json().catch(() => ({}))) as {
+      error?: { message?: string };
+    };
+    if (metaRes.status === 403 || metaRes.status === 404) {
+      throw new Error(
+        `Service Account (${params.creds.clientEmail}) cannot access this sheet. Share the Google Sheet with ${params.creds.clientEmail} as Viewer.`
+      );
+    }
+    throw new Error(
+      errBody?.error?.message ||
+        `Google Sheets API metadata error (HTTP ${metaRes.status}).`
+    );
+  }
+
+  const metaJson = (await metaRes.json()) as {
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+  };
+  const sheets = (Array.isArray(metaJson.sheets) ? metaJson.sheets : [])
+    .map((s) => ({
+      sheetId: s.properties?.sheetId,
+      title: (s.properties?.title || '').trim(),
+    }))
+    .filter((s) => Boolean(s.title));
+
+  pruneMapIfNeeded(spreadsheetMetaCache);
+  spreadsheetMetaCache.set(params.spreadsheetId, {
+    sheets,
+    expiresAt: now + META_CACHE_TTL_MS,
+  });
+
+  return sheets;
+}
+
+function findMatchingTabTitle(
+  sheets: Array<{ sheetId?: number; title: string }>,
+  requestedName?: string
+): string | null {
+  const target = requestedName?.trim();
+  if (!target) return null;
+  const exact = sheets.find((s) => s.title === target);
+  if (exact) return exact.title;
+  const lower = target.toLowerCase();
+  const ci = sheets.find((s) => s.title.toLowerCase() === lower);
+  return ci ? ci.title : null;
+}
+
+function normalizeMatrix(values?: unknown[][]): string[][] {
+  if (!Array.isArray(values)) return [];
+  return values.map((row) =>
+    Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []
+  );
+}
+
 async function fetchSheetViaServiceAccount(params: {
   spreadsheetId: string;
   gid: string | null;
   sheetName?: string;
+  dailySheet?: string;
+  monthlySheet?: string;
+  bundle?: boolean;
+  forceRefresh?: boolean;
   creds: ServiceAccountCreds;
 }): Promise<PublicSheetFetchResult> {
   const accessToken = await getServiceAccountAccessToken(params.creds);
-  let targetTab = params.sheetName?.trim() || '';
+  const needsMeta =
+    !params.sheetName?.trim() ||
+    Boolean(params.bundle && (params.dailySheet || params.monthlySheet));
 
-  if (!targetTab) {
-    const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      params.spreadsheetId
-    )}?fields=sheets.properties(sheetId,title)`;
-
-    const metaRes = await fetch(metaUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      cache: 'no-store',
+  let sheets: Array<{ sheetId?: number; title: string }> = [];
+  if (needsMeta) {
+    sheets = await getSpreadsheetTabsMeta({
+      spreadsheetId: params.spreadsheetId,
+      accessToken,
+      creds: params.creds,
+      forceRefresh: params.forceRefresh,
     });
+  }
 
-    if (!metaRes.ok) {
-      const errBody = (await metaRes.json().catch(() => ({}))) as {
-        error?: { message?: string };
-      };
-      if (metaRes.status === 403 || metaRes.status === 404) {
-        throw new Error(
-          `Service Account (${params.creds.clientEmail}) cannot access this sheet. Share the Google Sheet with ${params.creds.clientEmail} as Viewer.`
-        );
-      }
-      throw new Error(
-        errBody?.error?.message ||
-          `Google Sheets API metadata error (HTTP ${metaRes.status}).`
-      );
-    }
-
-    const metaJson = (await metaRes.json()) as {
-      sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
-    };
-    const sheets = Array.isArray(metaJson.sheets) ? metaJson.sheets : [];
+  let primaryTab = params.sheetName?.trim() || '';
+  if (!primaryTab) {
     if (params.gid) {
-      const byGid = sheets.find(
-        (s) => String(s.properties?.sheetId ?? '') === params.gid
-      );
-      targetTab = byGid?.properties?.title || '';
+      const byGid = sheets.find((s) => String(s.sheetId ?? '') === params.gid);
+      primaryTab = byGid?.title || '';
     }
-    if (!targetTab) {
-      targetTab = sheets[0]?.properties?.title || 'Sheet1';
+    if (!primaryTab) {
+      primaryTab = sheets[0]?.title || 'Sheet1';
     }
   }
 
-  const escapedTab = targetTab.replace(/'/g, "''");
-  const range = encodeURIComponent(`'${escapedTab}'!A1:Z5000`);
-  const valuesUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-    params.spreadsheetId
-  )}/values/${range}`;
+  const resolvedDailyTab = params.bundle
+    ? findMatchingTabTitle(sheets, params.dailySheet)
+    : null;
+  const resolvedMonthlyTab = params.bundle
+    ? findMatchingTabTitle(sheets, params.monthlySheet)
+    : null;
 
-  const valuesRes = await fetch(valuesUrl, {
+  const ranges: { key: 'primary' | 'daily' | 'monthly'; range: string }[] = [
+    {
+      key: 'primary',
+      range: `'${primaryTab.replace(/'/g, "''")}'!A1:Z5000`,
+    },
+  ];
+  if (resolvedDailyTab) {
+    ranges.push({
+      key: 'daily',
+      range: `'${resolvedDailyTab.replace(/'/g, "''")}'!A1:Z5000`,
+    });
+  }
+  if (resolvedMonthlyTab) {
+    ranges.push({
+      key: 'monthly',
+      range: `'${resolvedMonthlyTab.replace(/'/g, "''")}'!A1:Z5000`,
+    });
+  }
+
+  const batchParams = new URLSearchParams();
+  for (const item of ranges) {
+    batchParams.append('ranges', item.range);
+  }
+
+  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    params.spreadsheetId
+  )}/values:batchGet?${batchParams.toString()}`;
+
+  const valuesRes = await fetch(batchUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
     cache: 'no-store',
   });
@@ -334,73 +454,65 @@ async function fetchSheetViaServiceAccount(params: {
     }
     throw new Error(
       errBody?.error?.message ||
-        `Unable to read tab "${targetTab}" (HTTP ${valuesRes.status}).`
+        `Unable to read tab "${primaryTab}" (HTTP ${valuesRes.status}).`
     );
   }
 
-  const valuesJson = (await valuesRes.json()) as { values?: string[][] };
-  const rows = Array.isArray(valuesJson.values)
-    ? valuesJson.values.map((row) => row.map((cell) => String(cell ?? '')))
+  const batchJson = (await valuesRes.json()) as {
+    valueRanges?: Array<{ values?: unknown[][] }>;
+  };
+  const valueRanges = Array.isArray(batchJson.valueRanges)
+    ? batchJson.valueRanges
     : [];
 
+  let rows: string[][] = [];
+  let dailyRows: string[][] | null = null;
+  let monthlyRows: string[][] | null = null;
+
+  ranges.forEach((item, idx) => {
+    const matrix = normalizeMatrix(valueRanges[idx]?.values);
+    if (item.key === 'primary') rows = matrix;
+    else if (item.key === 'daily') dailyRows = matrix.length > 0 ? matrix : null;
+    else if (item.key === 'monthly')
+      monthlyRows = matrix.length > 0 ? matrix : null;
+  });
+
   if (rows.length === 0) {
-    throw new Error(`Tab "${targetTab}" appears to be empty.`);
+    throw new Error(`Tab "${primaryTab}" appears to be empty.`);
   }
 
   return {
     spreadsheetId: params.spreadsheetId,
     gid: params.gid,
     rows,
+    ...(params.bundle ? { dailyRows, monthlyRows } : {}),
     fetchedAt: new Date().toISOString(),
     authMode: 'service-account',
   };
 }
 
-export async function fetchPublicGoogleSheet(params: {
-  urlOrId: string;
+async function fetchPublicCsvTab(params: {
+  spreadsheetId: string;
+  gid: string | null;
+  publishedUrl: string | null;
   sheetName?: string;
-  gid?: string;
-}): Promise<PublicSheetFetchResult> {
-  const {
-    spreadsheetId,
-    gid: extractedGid,
-    publishedUrl,
-  } = extractGoogleSheetInfo(params.urlOrId);
-  if (!spreadsheetId) {
-    throw new Error(
-      'Invalid Google Sheet link or ID. Paste a link like https://docs.google.com/spreadsheets/d/...'
-    );
-  }
-
-  const resolvedGid = params.gid || extractedGid;
-
-  // Prefer server-side Google Service Account when configured in environment variables
-  const serviceCreds = parseServiceAccountFromEnv();
-  if (serviceCreds && !publishedUrl) {
-    return fetchSheetViaServiceAccount({
-      spreadsheetId,
-      gid: resolvedGid,
-      sheetName: params.sheetName,
-      creds: serviceCreds,
-    });
-  }
-
+}): Promise<string[][]> {
   const cacheBust = Date.now();
   let exportUrl: string;
 
-  if (publishedUrl) {
-    exportUrl = `${publishedUrl}&_ts=${cacheBust}`;
+  if (params.publishedUrl) {
+    exportUrl = `${params.publishedUrl}&_ts=${cacheBust}`;
   } else if (params.sheetName && params.sheetName.trim()) {
     exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      spreadsheetId
+      params.spreadsheetId
     )}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(params.sheetName.trim())}&_ts=${cacheBust}`;
-  } else if (resolvedGid) {
+  } else if (params.gid) {
     exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      spreadsheetId
-    )}/export?format=csv&gid=${encodeURIComponent(resolvedGid)}&_ts=${cacheBust}`;
+      params.spreadsheetId
+    )}/export?format=csv&gid=${encodeURIComponent(params.gid)}&_ts=${cacheBust}`;
   } else {
     exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      spreadsheetId
+      params.spreadsheetId
     )}/export?format=csv&_ts=${cacheBust}`;
   }
 
@@ -440,16 +552,148 @@ export async function fetchPublicGoogleSheet(params: {
     );
   }
 
-  const rows = parseCsvText(text);
-  if (rows.length === 0) {
-    throw new Error('The Google Sheet appears to be empty.');
+  return parseCsvText(text);
+}
+
+export async function fetchPublicGoogleSheet(params: {
+  urlOrId: string;
+  sheetName?: string;
+  gid?: string;
+  dailySheet?: string;
+  monthlySheet?: string;
+  bundle?: boolean;
+  forceRefresh?: boolean;
+}): Promise<PublicSheetFetchResult> {
+  const {
+    spreadsheetId,
+    gid: extractedGid,
+    publishedUrl,
+  } = extractGoogleSheetInfo(params.urlOrId);
+  if (!spreadsheetId) {
+    throw new Error(
+      'Invalid Google Sheet link or ID. Paste a link like https://docs.google.com/spreadsheets/d/...'
+    );
   }
 
-  return {
+  const resolvedGid = params.gid || extractedGid;
+  const cacheKey = JSON.stringify({
     spreadsheetId,
-    gid: resolvedGid,
-    rows,
-    fetchedAt: new Date().toISOString(),
-    authMode: 'public-csv',
+    gid: resolvedGid || '',
+    sheetName: params.sheetName || '',
+    dailySheet: params.bundle ? params.dailySheet || '' : '',
+    monthlySheet: params.bundle ? params.monthlySheet || '' : '',
+    bundle: Boolean(params.bundle),
+  });
+
+  const now = Date.now();
+  if (!params.forceRefresh) {
+    const cached = sheetResponseCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.result, cached: true };
+    }
+    const pending = inFlightRequests.get(cacheKey);
+    if (pending) {
+      return pending;
+    }
+  }
+
+  const runFetch = async (): Promise<PublicSheetFetchResult> => {
+    const serviceCreds = parseServiceAccountFromEnv();
+    let result: PublicSheetFetchResult;
+
+    if (serviceCreds && !publishedUrl) {
+      result = await fetchSheetViaServiceAccount({
+        spreadsheetId,
+        gid: resolvedGid,
+        sheetName: params.sheetName,
+        dailySheet: params.dailySheet,
+        monthlySheet: params.monthlySheet,
+        bundle: params.bundle,
+        forceRefresh: params.forceRefresh,
+        creds: serviceCreds,
+      });
+    } else if (params.bundle) {
+      const [primaryRes, dailyRes, monthlyRes] = await Promise.allSettled([
+        fetchPublicCsvTab({
+          spreadsheetId,
+          gid: resolvedGid,
+          publishedUrl,
+          sheetName: params.sheetName,
+        }),
+        params.dailySheet
+          ? fetchPublicCsvTab({
+              spreadsheetId,
+              gid: null,
+              publishedUrl: null,
+              sheetName: params.dailySheet,
+            })
+          : Promise.resolve([]),
+        params.monthlySheet
+          ? fetchPublicCsvTab({
+              spreadsheetId,
+              gid: null,
+              publishedUrl: null,
+              sheetName: params.monthlySheet,
+            })
+          : Promise.resolve([]),
+      ]);
+
+      if (primaryRes.status === 'rejected') {
+        throw primaryRes.reason;
+      }
+      if (primaryRes.value.length === 0) {
+        throw new Error('The Google Sheet appears to be empty.');
+      }
+
+      result = {
+        spreadsheetId,
+        gid: resolvedGid,
+        rows: primaryRes.value,
+        dailyRows:
+          dailyRes.status === 'fulfilled' && dailyRes.value.length > 0
+            ? dailyRes.value
+            : null,
+        monthlyRows:
+          monthlyRes.status === 'fulfilled' && monthlyRes.value.length > 0
+            ? monthlyRes.value
+            : null,
+        fetchedAt: new Date().toISOString(),
+        authMode: 'public-csv',
+      };
+    } else {
+      const rows = await fetchPublicCsvTab({
+        spreadsheetId,
+        gid: resolvedGid,
+        publishedUrl,
+        sheetName: params.sheetName,
+      });
+      if (rows.length === 0) {
+        throw new Error('The Google Sheet appears to be empty.');
+      }
+      result = {
+        spreadsheetId,
+        gid: resolvedGid,
+        rows,
+        fetchedAt: new Date().toISOString(),
+        authMode: 'public-csv',
+      };
+    }
+
+    pruneMapIfNeeded(sheetResponseCache);
+    sheetResponseCache.set(cacheKey, {
+      result,
+      expiresAt: Date.now() + SHEET_CACHE_TTL_MS,
+    });
+    return { ...result, cached: false };
   };
+
+  if (params.forceRefresh) {
+    return runFetch();
+  }
+
+  const promise = runFetch().finally(() => {
+    inFlightRequests.delete(cacheKey);
+  });
+  inFlightRequests.set(cacheKey, promise);
+  return promise;
 }

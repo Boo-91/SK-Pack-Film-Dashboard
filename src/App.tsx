@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { User } from 'firebase/auth';
 import {
@@ -124,7 +124,9 @@ export default function App() {
   const [isBootstrapping, setIsBootstrapping] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(30);
+  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(300);
+  const lastSyncTimestampRef = useRef<number>(0);
+  const isSyncInFlightRef = useRef<boolean>(false);
 
   const [user, setUser] = useState<User | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
@@ -147,7 +149,7 @@ export default function App() {
   const [isPresentPlaying, setIsPresentPlaying] = useState(true);
   const [presentIntervalSec, setPresentIntervalSec] =
     useState<PresentIntervalSec>(15);
-  const [presentElapsedMs, setPresentElapsedMs] = useState(0);
+  const [presentResetToken, setPresentResetToken] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const canFullscreen =
@@ -155,7 +157,7 @@ export default function App() {
 
   const stepPresentSlide = useCallback((delta: 1 | -1) => {
     setSelectedRecord(null);
-    setPresentElapsedMs(0);
+    setPresentResetToken((n) => n + 1);
     setActiveView((prev) => {
       const idx = PRESENT_SLIDES.findIndex((s) => s.id === prev);
       const baseIdx = idx === -1 ? 0 : idx;
@@ -168,7 +170,7 @@ export default function App() {
 
   const handleSelectPresentSlide = useCallback((id: string) => {
     setSelectedRecord(null);
-    setPresentElapsedMs(0);
+    setPresentResetToken((n) => n + 1);
     setActiveView(id as ActiveView);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
@@ -177,13 +179,13 @@ export default function App() {
     setMobileNavOpen(false);
     setIsPresenting(true);
     setIsPresentPlaying(true);
-    setPresentElapsedMs(0);
+    setPresentResetToken((n) => n + 1);
   }, []);
 
   const handleExitPresent = useCallback(() => {
     setIsPresenting(false);
     setIsPresentPlaying(false);
-    setPresentElapsedMs(0);
+    setPresentResetToken((n) => n + 1);
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -206,33 +208,6 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  useEffect(() => {
-    if (!isPresenting || !isPresentPlaying || !user) return;
-    const totalMs = presentIntervalSec * 1000;
-    let lastTick = Date.now();
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const delta = now - lastTick;
-      lastTick = now;
-      setPresentElapsedMs((prev) => {
-        const next = prev + delta;
-        return next >= totalMs ? totalMs : next;
-      });
-    }, 100);
-    return () => window.clearInterval(timer);
-  }, [isPresenting, isPresentPlaying, presentIntervalSec, user]);
-
-  useEffect(() => {
-    if (!isPresenting || !isPresentPlaying) return;
-    if (presentElapsedMs < presentIntervalSec * 1000) return;
-    stepPresentSlide(1);
-  }, [
-    presentElapsedMs,
-    presentIntervalSec,
-    isPresenting,
-    isPresentPlaying,
-    stepPresentSlide,
-  ]);
 
   useEffect(() => {
     if (!isPresenting) return;
@@ -278,18 +253,31 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  const fetchPublicTabRows = async (sheetUrl: string, tabName?: string) => {
+  const fetchPublicSheetBundle = async (params: {
+    sheetUrl: string;
+    tabName?: string;
+    dailyIssuesTab?: string;
+    monthlyIssuesTab?: string;
+    forceRefresh?: boolean;
+  }) => {
     const idToken = await getCurrentUserIdToken();
     if (!idToken) {
       throw new Error('Authentication required to load company Google Sheets.');
     }
 
-    const params = new URLSearchParams();
-    if (sheetUrl) params.set('url', sheetUrl);
-    if (tabName) params.set('sheet', tabName);
-    params.set('_t', String(Date.now()));
+    const query = new URLSearchParams();
+    query.set('bundle', '1');
+    if (params.sheetUrl) query.set('url', params.sheetUrl);
+    if (params.tabName) query.set('sheet', params.tabName);
+    if (params.dailyIssuesTab) query.set('dailySheet', params.dailyIssuesTab);
+    if (params.monthlyIssuesTab)
+      query.set('monthlySheet', params.monthlyIssuesTab);
+    if (params.forceRefresh) {
+      query.set('force', '1');
+      query.set('_t', String(Date.now()));
+    }
 
-    const res = await fetch(`/api/sheet?${params.toString()}`, {
+    const res = await fetch(`/api/sheet?${query.toString()}`, {
       cache: 'no-store',
       headers: {
         Authorization: `Bearer ${idToken}`,
@@ -299,7 +287,12 @@ export default function App() {
     if (!res.ok) {
       throw new Error(payload?.error || 'Unable to load Google Sheet.');
     }
-    return payload as { spreadsheetId?: string; rows?: string[][] };
+    return payload as {
+      spreadsheetId?: string;
+      rows?: string[][];
+      dailyRows?: string[][] | null;
+      monthlyRows?: string[][] | null;
+    };
   };
 
   const loadPublicSheet = useCallback(
@@ -308,32 +301,28 @@ export default function App() {
       tabName?: string,
       persist = true,
       dailyIssuesTab = DEFAULT_DAILY_ISSUES_TAB,
-      monthlyIssuesTab = DEFAULT_MONTHLY_ISSUES_TAB
+      monthlyIssuesTab = DEFAULT_MONTHLY_ISSUES_TAB,
+      forceRefresh = false
     ) => {
+      if (isSyncInFlightRef.current) return;
+      isSyncInFlightRef.current = true;
       setIsSyncing(true);
       setSyncError(null);
       try {
-        const [packingRes, dailyRes, monthlyRes] = await Promise.allSettled([
-          fetchPublicTabRows(sheetUrl, tabName),
-          dailyIssuesTab
-            ? fetchPublicTabRows(sheetUrl, dailyIssuesTab)
-            : Promise.reject(new Error('Skipped')),
-          monthlyIssuesTab
-            ? fetchPublicTabRows(sheetUrl, monthlyIssuesTab)
-            : Promise.reject(new Error('Skipped')),
-        ]);
+        const payload = await fetchPublicSheetBundle({
+          sheetUrl,
+          tabName,
+          dailyIssuesTab,
+          monthlyIssuesTab,
+          forceRefresh,
+        });
 
-        if (packingRes.status === 'rejected') {
-          throw packingRes.reason;
-        }
-
-        const payload = packingRes.value;
         const parsed = parseRowsToCapacityData(payload.rows || []);
         setRecords(parsed.records);
 
         let dailyIssuesSynced = false;
-        if (dailyRes.status === 'fulfilled' && dailyRes.value.rows?.length) {
-          const parsedDaily = parseRowsToDailyIssues(dailyRes.value.rows);
+        if (payload.dailyRows?.length) {
+          const parsedDaily = parseRowsToDailyIssues(payload.dailyRows);
           if (parsedDaily.length > 0) {
             setDailyIssues(parsedDaily);
             dailyIssuesSynced = true;
@@ -341,14 +330,15 @@ export default function App() {
         }
 
         let monthlyIssuesSynced = false;
-        if (monthlyRes.status === 'fulfilled' && monthlyRes.value.rows?.length) {
-          const parsedMonthly = parseRowsToMonthlyIssues(monthlyRes.value.rows);
+        if (payload.monthlyRows?.length) {
+          const parsedMonthly = parseRowsToMonthlyIssues(payload.monthlyRows);
           if (parsedMonthly.length > 0) {
             setMonthlyIssues(parsedMonthly);
             monthlyIssuesSynced = true;
           }
         }
 
+        lastSyncTimestampRef.current = Date.now();
         setConnection({
           mode: 'public-url',
           sourceLabel: tabName
@@ -386,6 +376,7 @@ export default function App() {
           err instanceof Error ? err.message : 'Failed to fetch Google Sheet.';
         setSyncError(msg);
       } finally {
+        isSyncInFlightRef.current = false;
         setIsSyncing(false);
       }
     },
@@ -450,66 +441,73 @@ export default function App() {
     };
   }, [user, loadPublicSheet]);
 
-  const handleSyncNow = useCallback(async () => {
-    if (connection.mode === 'public-url') {
-      const urlArg =
-        connection.sheetUrl === 'ENV:GOOGLE_SHEET_URL'
-          ? ''
-          : connection.sheetUrl || '';
-      await loadPublicSheet(
-        urlArg,
-        connection.selectedTab,
-        false,
-        connection.dailyIssuesTab || DEFAULT_DAILY_ISSUES_TAB,
-        connection.monthlyIssuesTab || DEFAULT_MONTHLY_ISSUES_TAB
-      );
-    } else {
-      try {
-        const checkRes = await fetch('/api/sheet?check=1', {
-          cache: 'no-store',
-        });
-        if (checkRes.ok) {
-          const info = await checkRes.json();
-          if (info?.hasDefaultEnvSheet) {
-            await loadPublicSheet(
-              '',
-              undefined,
-              false,
-              DEFAULT_DAILY_ISSUES_TAB,
-              DEFAULT_MONTHLY_ISSUES_TAB
-            );
-            return;
+  const handleSyncNow = useCallback(
+    async (forceRefresh = true) => {
+      if (connection.mode === 'public-url') {
+        const urlArg =
+          connection.sheetUrl === 'ENV:GOOGLE_SHEET_URL'
+            ? ''
+            : connection.sheetUrl || '';
+        await loadPublicSheet(
+          urlArg,
+          connection.selectedTab,
+          false,
+          connection.dailyIssuesTab || DEFAULT_DAILY_ISSUES_TAB,
+          connection.monthlyIssuesTab || DEFAULT_MONTHLY_ISSUES_TAB,
+          forceRefresh
+        );
+      } else {
+        try {
+          const checkRes = await fetch('/api/sheet?check=1', {
+            cache: 'no-store',
+          });
+          if (checkRes.ok) {
+            const info = await checkRes.json();
+            if (info?.hasDefaultEnvSheet) {
+              await loadPublicSheet(
+                '',
+                undefined,
+                false,
+                DEFAULT_DAILY_ISSUES_TAB,
+                DEFAULT_MONTHLY_ISSUES_TAB,
+                forceRefresh
+              );
+              return;
+            }
           }
+        } catch {
+          // Ignore check error
         }
-      } catch {
-        // Ignore check error
+        setConnection((prev) => ({
+          ...prev,
+          lastSyncedAt: formatClockTime(new Date()),
+        }));
       }
-      setConnection((prev) => ({
-        ...prev,
-        lastSyncedAt: formatClockTime(new Date()),
-      }));
-    }
-  }, [connection, loadPublicSheet]);
+    },
+    [connection, loadPublicSheet]
+  );
 
   useEffect(() => {
     if (!user || autoRefreshSec <= 0 || connection.mode === 'demo') return;
     const timer = window.setInterval(() => {
-      handleSyncNow();
+      if (document.visibilityState === 'hidden') return;
+      void handleSyncNow(false);
     }, autoRefreshSec * 1000);
     return () => window.clearInterval(timer);
   }, [user, autoRefreshSec, connection.mode, handleSyncNow]);
 
   useEffect(() => {
-    if (!user || connection.mode === 'demo') return;
+    if (!user || autoRefreshSec <= 0 || connection.mode === 'demo') return;
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        handleSyncNow();
-      }
+      if (document.visibilityState !== 'visible') return;
+      const minElapsedMs = Math.max(60_000, autoRefreshSec * 1000);
+      if (Date.now() - lastSyncTimestampRef.current < minElapsedMs) return;
+      void handleSyncNow(false);
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () =>
       document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [user, connection.mode, handleSyncNow]);
+  }, [user, autoRefreshSec, connection.mode, handleSyncNow]);
 
   const handleGoogleLogin = async () => {
     setIsLoggingIn(true);
@@ -971,13 +969,13 @@ export default function App() {
                 className="hidden sm:block h-9 px-2.5 text-xs font-medium glass-control rounded-lg cursor-pointer"
               >
                 <option value={0}>Sync: Manual</option>
-                <option value={30}>Auto-Sync: 30s</option>
                 <option value={60}>Auto-Sync: 60s</option>
+                <option value={300}>Auto-Sync: 5m</option>
               </select>
 
               <button
                 type="button"
-                onClick={handleSyncNow}
+                onClick={() => handleSyncNow(true)}
                 disabled={isBootstrapping || isSyncing}
                 className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium btn-violet-glow disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -1011,7 +1009,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={handleSyncNow}
+                  onClick={() => handleSyncNow(true)}
                   className="text-xs font-medium text-rose-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Retry Sync
@@ -1222,20 +1220,17 @@ export default function App() {
               activeSlideId={activeView}
               isPlaying={isPresentPlaying}
               intervalSec={presentIntervalSec}
-              progressPct={(presentElapsedMs / (presentIntervalSec * 1000)) * 100}
-              remainingSec={Math.max(
-                0,
-                Math.ceil((presentIntervalSec * 1000 - presentElapsedMs) / 1000)
-              )}
+              resetToken={presentResetToken}
               isFullscreen={isFullscreen}
               canFullscreen={canFullscreen}
               onSelectSlide={handleSelectPresentSlide}
               onPrev={() => stepPresentSlide(-1)}
               onNext={() => stepPresentSlide(1)}
+              onAdvance={() => stepPresentSlide(1)}
               onTogglePlay={() => setIsPresentPlaying((p) => !p)}
               onChangeInterval={(sec) => {
                 setPresentIntervalSec(sec);
-                setPresentElapsedMs(0);
+                setPresentResetToken((n) => n + 1);
               }}
               onToggleFullscreen={handleToggleFullscreen}
               onExit={handleExitPresent}

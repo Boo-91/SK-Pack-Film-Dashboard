@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Maximize2,
@@ -29,13 +29,13 @@ interface PresentationBarProps {
   activeSlideId: string;
   isPlaying: boolean;
   intervalSec: PresentIntervalSec;
-  progressPct: number;
-  remainingSec: number;
+  resetToken: number;
   isFullscreen: boolean;
   canFullscreen: boolean;
   onSelectSlide: (id: string) => void;
   onPrev: () => void;
   onNext: () => void;
+  onAdvance: () => void;
   onTogglePlay: () => void;
   onChangeInterval: (sec: PresentIntervalSec) => void;
   onToggleFullscreen: () => void;
@@ -47,13 +47,13 @@ export function PresentationBar({
   activeSlideId,
   isPlaying,
   intervalSec,
-  progressPct,
-  remainingSec,
+  resetToken,
   isFullscreen,
   canFullscreen,
   onSelectSlide,
   onPrev,
   onNext,
+  onAdvance,
   onTogglePlay,
   onChangeInterval,
   onToggleFullscreen,
@@ -64,6 +64,67 @@ export function PresentationBar({
     slides.findIndex((s) => s.id === activeSlideId)
   );
   const activeSlide = slides[activeIndex];
+
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const accumulatedMsRef = useRef(0);
+  const startedAtRef = useRef<number | null>(null);
+  const advancedForCycleRef = useRef(false);
+  const onAdvanceRef = useRef(onAdvance);
+  onAdvanceRef.current = onAdvance;
+
+  useEffect(() => {
+    accumulatedMsRef.current = 0;
+    startedAtRef.current = isPlaying ? Date.now() : null;
+    advancedForCycleRef.current = false;
+    setElapsedSec(0);
+  }, [activeSlideId, intervalSec, resetToken]);
+
+  useEffect(() => {
+    if (!isPlaying) {
+      if (startedAtRef.current !== null) {
+        accumulatedMsRef.current += Date.now() - startedAtRef.current;
+        startedAtRef.current = null;
+      }
+      return;
+    }
+
+    startedAtRef.current = Date.now();
+    const totalMs = intervalSec * 1000;
+
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        startedAtRef.current = Date.now();
+        return;
+      }
+      const runningMs =
+        startedAtRef.current !== null ? Date.now() - startedAtRef.current : 0;
+      const totalElapsedMs = accumulatedMsRef.current + runningMs;
+
+      if (totalElapsedMs >= totalMs) {
+        setElapsedSec(intervalSec);
+        if (!advancedForCycleRef.current) {
+          advancedForCycleRef.current = true;
+          onAdvanceRef.current();
+        }
+        return;
+      }
+
+      const nextElapsedSec = Math.min(intervalSec, Math.floor(totalElapsedMs / 1000));
+      setElapsedSec((prev) => (prev === nextElapsedSec ? prev : nextElapsedSec));
+    };
+
+    const timer = window.setInterval(tick, 500);
+    return () => {
+      if (startedAtRef.current !== null) {
+        accumulatedMsRef.current += Date.now() - startedAtRef.current;
+        startedAtRef.current = null;
+      }
+      window.clearInterval(timer);
+    };
+  }, [isPlaying, intervalSec, activeSlideId, resetToken]);
+
+  const remainingSec = Math.max(0, intervalSec - elapsedSec);
+  const progressPct = Math.min(100, Math.max(0, (elapsedSec / intervalSec) * 100));
 
   return (
     <motion.div
@@ -79,8 +140,8 @@ export function PresentationBar({
         {/* Top Countdown Progress Line */}
         <div className="h-[2.5px] w-full bg-[#25134D]/80 overflow-hidden">
           <div
-            className="h-full bg-gradient-to-r from-[#6A2FC8] via-[#9D71E8] to-[#D1B8FF] shadow-[0_0_10px_rgba(157,113,232,0.9)] transition-[width] duration-100 ease-linear"
-            style={{ width: `${Math.min(100, Math.max(0, progressPct))}%` }}
+            className="h-full bg-gradient-to-r from-[#6A2FC8] via-[#9D71E8] to-[#D1B8FF] shadow-[0_0_10px_rgba(157,113,232,0.9)] transition-[width] duration-700 ease-linear"
+            style={{ width: `${progressPct}%` }}
           />
         </div>
 
